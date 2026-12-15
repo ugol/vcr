@@ -30,9 +30,9 @@ if (processed.changed && !dryRun) {
 }
 
 console.log(
-  `${dryRun ? "Would update" : "Updated"} ${path.relative(process.cwd(), markdownPath)}: ${processed.rendered} rendered, ${processed.reused} reused, ${processed.changed ? "markdown changed" : "markdown unchanged"}`
+  `${dryRun ? "Would update" : "Updated"} ${path.relative(process.cwd(), markdownPath)}: ${processed.rendered} rendered, ${processed.reused} reused, ${processed.skipped} skipped, ${processed.changed ? "markdown changed" : "markdown unchanged"}`
 );
-if (processed.rendered === 0 && processed.reused === 0) {
+if (processed.rendered === 0 && processed.reused === 0 && processed.skipped === 0) {
   console.log(`No terminal blocks found in ${path.relative(process.cwd(), markdownPath)}; ${dryRun ? "no artifacts would be generated" : "no artifacts were generated"}`);
 }
 
@@ -43,6 +43,7 @@ async function renderTerminalBlocks(input) {
   let lastIndex = 0;
   let rendered = 0;
   let reused = 0;
+  let skipped = 0;
   let match;
 
   while ((match = fencePattern.exec(withoutCached)) !== null) {
@@ -62,21 +63,25 @@ async function renderTerminalBlocks(input) {
     const assetPath = path.join(cacheDir, basename);
     const mediaPath = relativeMarkdownAssetPath(markdownPath, assetPath);
 
-    const assetExists = await exists(assetPath);
-    if (!assetExists || options.force) {
+    const assetExists = await hasRecording(assetPath, hash);
+    if (!assetExists && skipRender) {
+      // Keep the editable fence visible until a recording is available.
+      output += withoutCached.slice(blockStart, match.index + full.length);
+      lastIndex = match.index + full.length;
+      skipped += 1;
+      continue;
+    }
+    if (!assetExists || (options.force && !skipRender)) {
       rendered += 1;
       if (!dryRun && !skipRender) {
         await fs.mkdir(cacheDir, { recursive: true });
-        await renderWithVhs(script, assetPath, blockFormat, vhsBin);
-      } else if (!dryRun && skipRender) {
-        await fs.mkdir(cacheDir, { recursive: true });
-        await fs.writeFile(assetPath, `placeholder for ${hash}\n`);
+        await renderWithVhs(script, assetPath, blockFormat, vhsBin, hash);
       }
     } else {
       reused += 1;
     }
 
-    const durationMs = !dryRun && !skipRender && await exists(assetPath)
+    const durationMs = !dryRun && !skipRender
       ? readMediaDurationMs(assetPath)
       : undefined;
 
@@ -89,6 +94,7 @@ async function renderTerminalBlocks(input) {
     markdown: output,
     rendered,
     reused,
+    skipped,
     changed: output !== input,
   };
 }
@@ -99,7 +105,8 @@ function stripCachedBlocks(input) {
   const danglingClearTextPattern = /<!-- sli-terminal:start(?:(?!<!-- sli-terminal:start)[\s\S])*?<!-- sli-terminal:source -->\n(?=```|~~~)/g;
 
   return replaceUntilStable(input, [
-    { pattern: clearTextPattern, replacer: (_block, source) => source },
+    { pattern: clearTextPattern, replacer: (_block, source) =>
+      source.replace(/^<div hidden data-terminal-source>\n\n([\s\S]*)\n\n<\/div>\n<\/div>$/, "$1") },
     { pattern: legacyBase64Pattern, replacer: (_block, encoded) => Buffer.from(encoded.trim(), "base64").toString("utf8") },
     { pattern: danglingClearTextPattern, replacer: () => "" },
   ]);
@@ -122,11 +129,13 @@ function replaceUntilStable(input, replacements) {
 
 function buildCachedBlock({ language, meta, script, hash, blockFormat, mediaPath, durationMs }) {
   const source = `\`\`\`${language}${meta ? ` ${meta}` : ""}\n${script}\n\`\`\``;
+  // Vue handles missing or unplayable media independently for each tape.
+  const onError = '@error="$event.target.hidden = true; $event.target.closest(\'[data-terminal]\').querySelector(\'[data-terminal-source]\').hidden = false"';
   const media = blockFormat === "gif"
-    ? `![Terminal recording](${mediaPath})`
-    : `<video src="${mediaPath}" controls autoplay playsinline muted></video>`;
+    ? `<img src="${mediaPath}" alt="Terminal recording" ${onError}>`
+    : `<video src="${mediaPath}" controls autoplay playsinline muted ${onError}></video>`;
   const durationMeta = durationMs ? ` durationMs=${durationMs}` : "";
-  return `${START} hash=${hash} format=${blockFormat}${durationMeta} -->\n${media}\n${SOURCE}\n${source}\n${END}`;
+  return `${START} hash=${hash} format=${blockFormat}${durationMeta} -->\n<div data-terminal>\n${media}\n${SOURCE}\n<div hidden data-terminal-source>\n\n${source}\n\n</div>\n</div>\n${END}`;
 }
 
 function relativeMarkdownAssetPath(markdownFile, assetPath) {
@@ -134,13 +143,13 @@ function relativeMarkdownAssetPath(markdownFile, assetPath) {
   return relativePath.startsWith(".") ? relativePath : `./${relativePath}`;
 }
 
-async function renderWithVhs(script, assetPath, blockFormat, command) {
+async function renderWithVhs(script, assetPath, blockFormat, command, hash) {
   const tmpDir = await fs.mkdtemp(path.join(path.dirname(assetPath), ".tmp-"));
   const tapePath = path.join(tmpDir, "render.tape");
   const tape = script.replace(/^\s*Output\s+.*$/m, "").trimStart();
   await fs.writeFile(tapePath, `Output ${JSON.stringify(assetPath)}\n${tape}`);
   await run(command, [tapePath], { cwd: projectRoot });
-  if (!(await exists(assetPath))) {
+  if (!(await hasRecording(assetPath, hash))) {
     throw new Error(`vhs did not create ${assetPath}`);
   }
   if (!assetPath.endsWith(`.${blockFormat}`)) {
@@ -233,11 +242,15 @@ function slug(input) {
   return input.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40);
 }
 
-async function exists(file) {
+async function hasRecording(file, hash) {
   try {
-    await fs.access(file);
-    return true;
-  } catch {
+    const stat = await fs.stat(file);
+    if (!stat.isFile() || !stat.size) return false;
+    // Older --skip-render runs wrote these into the real media cache.
+    const placeholder = `placeholder for ${hash}\n`;
+    return stat.size !== placeholder.length || await fs.readFile(file, "utf8") !== placeholder;
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
     return false;
   }
 }
